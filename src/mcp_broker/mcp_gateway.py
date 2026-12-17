@@ -193,11 +193,19 @@ class MCPGateway:
             value,
             dict,
         ):
-            return value
+            dumped = dict(value)
+        else:
+            dumped = cls._model_dump(
+                value
+            )
 
-        dumped = cls._model_dump(
-            value
-        )
+        # mcp>=2 dumps ToolAnnotations with snake_case keys; keep the
+        # protocol name readOnlyHint available for downstream checks.
+        if (
+            "readOnlyHint" not in dumped
+            and isinstance(dumped.get("read_only_hint"), bool)
+        ):
+            dumped["readOnlyHint"] = dumped["read_only_hint"]
 
         return dumped or None
 
@@ -323,6 +331,23 @@ class MCPGateway:
                 "path",
                 default=None,
             )
+
+            # Our OpenAPI MCP servers publish the method and path in _meta
+            # (see openapi_loader.tag_component_with_http_method).
+            meta = self._model_dump(
+                self._first_value(
+                    tool,
+                    "meta",
+                    "_meta",
+                    default=None,
+                )
+            )
+
+            if http_method is None:
+                http_method = meta.get("http_method")
+
+            if api_path is None:
+                api_path = meta.get("api_path")
 
             descriptor_data: dict[
                 str,
