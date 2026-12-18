@@ -5,6 +5,10 @@ POST /v1/chat answers one question, using the same engine as the CLI
 (mcp_broker.chat_engine). Conversations are stored in PostgreSQL, so a
 client continues one by sending back the conversation_id it was given.
 
+Every chat request needs the user's Factigent login token
+(Authorization: Bearer <jwt>); see mcp_broker.auth. The token is passed on
+to the APIs the tools call, so each API sees the same user.
+
 Run:
     PYTHONPATH=src uvicorn mcp_broker.api:app --port 8100
 """
@@ -16,13 +20,23 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from mcp_broker.auth import (
+    AuthError,
+    ForbiddenError,
+    Identity,
+    TokenVerifier,
+    auth_disabled,
+    extract_token,
+)
 from mcp_broker.chat_engine import EngineResources, build_engine
 from mcp_broker.conversation_store import ConversationStore
 from mcp_broker.db import Database
 from mcp_broker.guardrails_service import FactigentGuardrails
+from mcp_broker.mcp_gateway import forwarding_headers
 from mcp_broker.models import UserContext
 from mcp_broker.settings import get_settings
 
@@ -84,6 +98,8 @@ class AppState:
     conversation_store: ConversationStore
     resources: EngineResources
     contexts: OrderedDict[str, dict[str, list[Any]]]
+    # None only when AUTH_DISABLED=true (local testing).
+    verifier: TokenVerifier | None
 
 
 state = AppState()
@@ -101,6 +117,15 @@ def _debug_enabled() -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+
+    if auth_disabled():
+        print(
+            "WARNING: AUTH_DISABLED=true. /v1/chat accepts any caller and "
+            "trusts X-User-Id. Local testing only."
+        )
+        state.verifier = None
+    else:
+        state.verifier = TokenVerifier.from_environment()
 
     state.db = Database()
     await state.db.open()
@@ -174,26 +199,77 @@ def _context_for(conversation_id: str) -> dict[str, list[Any]]:
     return context
 
 
+bearer = HTTPBearer(
+    auto_error=False,
+    description="The user's Factigent login token.",
+)
+
+
+def _unauthorized(message: str) -> HTTPException:
+    return HTTPException(
+        status_code=401,
+        detail=message,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def current_identity(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    fact_auth_token: str | None = Header(
+        default=None,
+        alias="Fact-Auth-Token",
+        description="The token as 'Bearer <jwt>', instead of Authorization.",
+        include_in_schema=False,
+    ),
+    x_user_id: str | None = Header(
+        default=None,
+        alias="X-User-Id",
+        description="Only with AUTH_DISABLED=true (local testing).",
+        include_in_schema=False,
+    ),
+) -> Identity:
+    if state.verifier is None:
+        user_id = str(x_user_id or "").strip()
+        if not user_id:
+            raise HTTPException(
+                status_code=400,
+                detail="AUTH_DISABLED is on: send X-User-Id.",
+            )
+        return Identity(user_id=user_id, roles=frozenset({"ROLE_ADMIN"}))
+
+    try:
+        token = extract_token(
+            f"{credentials.scheme} {credentials.credentials}" if credentials else None,
+            fact_auth_token,
+        )
+        if token is None:
+            raise AuthError("Sign in: this API needs a Factigent login token.")
+        return state.verifier.verify(token)
+    except AuthError as exc:
+        raise _unauthorized(str(exc))
+    except ForbiddenError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+def _user_context(identity: Identity) -> UserContext:
+    # Tool policies match roles without the ROLE_ prefix ("admin") and
+    # permissions as scopes.
+    return UserContext(
+        user_id=identity.user_id,
+        roles={
+            role.removeprefix("ROLE_").casefold() for role in identity.roles
+        },
+        scopes=set(identity.permissions),
+    )
+
+
 @app.post("/v1/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
-    x_user_id: str = Header(
-        ...,
-        alias="X-User-Id",
-        description=(
-            "The user asking. Trusted as given for now; it will come from "
-            "the Factigent login once user identity is in place."
-        ),
-    ),
+    identity: Identity = Depends(current_identity),
 ) -> ChatResponse:
-    user_id = x_user_id.strip()
-
-    if not user_id:
-        raise HTTPException(status_code=400, detail="X-User-Id cannot be empty.")
-
-    # Until user identity and site permissions exist, every caller gets
-    # the same access as the CLI.
-    user = UserContext(user_id=user_id, roles={"admin"})
+    user_id = identity.user_id
+    user = _user_context(identity)
     store = state.conversation_store
 
     conversation_id = request.conversation_id
@@ -222,12 +298,18 @@ async def chat(
         conversation_id = await store.create_conversation(user_id=user_id)
         history = []
 
-    outcome = await state.resources.engine.answer(
-        query=request.query,
-        user=user,
-        history=history,
-        conversation_context=_context_for(conversation_id),
+    # The tools' APIs get the same token, so they check the same user.
+    headers = (
+        {"Fact-Auth-Token": f"Bearer {identity.token}"} if identity.token else {}
     )
+
+    with forwarding_headers(headers):
+        outcome = await state.resources.engine.answer(
+            query=request.query,
+            user=user,
+            history=history,
+            conversation_context=_context_for(conversation_id),
+        )
 
     if outcome.status == "input_blocked":
         return ChatResponse(

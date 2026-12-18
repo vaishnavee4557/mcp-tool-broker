@@ -9,7 +9,10 @@ import uuid
 from fastapi.testclient import TestClient
 
 from mcp_broker import api
+from mcp_broker.auth import TokenVerifier
 from mcp_broker.chat_engine import ChatOutcome, ToolCallRecord
+from mcp_broker.mcp_gateway import _forward_headers
+from jwt_helpers import PUBLIC_KEY, make_token
 
 
 class FakeStore:
@@ -40,6 +43,8 @@ class FakeEngine:
 
     async def answer(self, *, query, user, history, conversation_context):
         self.calls.append((query, user.user_id, list(history)))
+        self.forwarded = dict(_forward_headers.get())
+        self.user = user
         return self.outcome
 
 
@@ -54,12 +59,14 @@ def client_with(outcome):
     api.state.conversation_store = FakeStore()
     api.state.resources = FakeResources(FakeEngine(outcome))
     api.state.contexts = OrderedDict()
+    api.state.verifier = TokenVerifier(PUBLIC_KEY)
     # No "with": the lifespan, which connects to real services, is skipped.
     return TestClient(api.app)
 
 
 def ask(client, body, user="u1"):
-    return client.post("/v1/chat", json=body, headers={"X-User-Id": user})
+    token = make_token(sub=user)
+    return client.post("/v1/chat", json=body, headers={"Authorization": f"Bearer {token}"})
 
 
 def test_answer_with_tool_calls_and_stored_messages():
@@ -112,6 +119,34 @@ def test_no_answer_gives_a_hint():
 def test_llm_failure_is_502_and_bad_input_is_rejected():
     client = client_with(ChatOutcome(status="llm_error", error="timeout"))
     assert ask(client, {"query": "q"}).status_code == 502
-    assert client.post("/v1/chat", json={"query": "q"}).status_code == 422
+    assert client.post("/v1/chat", json={"query": "q"}).status_code == 401
     assert ask(client, {"query": ""}).status_code == 422
     assert ask(client, {"query": "q", "conversation_id": "not-a-uuid"}).status_code == 400
+
+
+def test_no_token_or_bad_token_is_401_and_wrong_role_is_403():
+    client = client_with(ChatOutcome(status="answered", answer="ok", query="q"))
+    missing = client.post("/v1/chat", json={"query": "q"})
+    assert missing.status_code == 401
+    assert missing.headers["WWW-Authenticate"] == "Bearer"
+    # X-User-Id alone no longer identifies anyone.
+    assert client.post("/v1/chat", json={"query": "q"}, headers={"X-User-Id": "u1"}).status_code == 401
+    expired = make_token(expires_in=-120)
+    assert client.post("/v1/chat", json={"query": "q"}, headers={"Authorization": f"Bearer {expired}"}).status_code == 401
+    guest = make_token(roles=("ROLE_GUEST",))
+    assert client.post("/v1/chat", json={"query": "q"}, headers={"Authorization": f"Bearer {guest}"}).status_code == 403
+    assert api.state.resources.engine.calls == []
+
+
+def test_token_identifies_the_user_and_is_passed_to_tools():
+    client = client_with(ChatOutcome(status="answered", answer="ok", query="q"))
+    token = make_token(sub="anita", roles=("ROLE_ADMIN",))
+    response = client.post("/v1/chat", json={"query": "q"}, headers={"Fact-Auth-Token": f"Bearer {token}"})
+    assert response.status_code == 200
+    engine = api.state.resources.engine
+    assert engine.user.user_id == "anita"
+    assert engine.user.roles == {"admin"}
+    assert engine.user.scopes == {"view_limits"}
+    assert engine.forwarded == {"Fact-Auth-Token": f"Bearer {token}"}
+    # Nothing leaks into calls made outside the request.
+    assert _forward_headers.get() == {}

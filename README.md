@@ -106,8 +106,11 @@ Chat API (from `src`, with the MCP servers running):
 uvicorn mcp_broker.api:app --port 8100
 ```
 
+Every `/v1/chat` call needs the user's Factigent login token, the same token the Factigent app
+sends to its API gateway:
+
 ```bash
-curl -s -X POST http://127.0.0.1:8100/v1/chat -H 'Content-Type: application/json' -H 'X-User-Id: test-user' -d '{"query":"Which machines are on Line 2?"}'
+curl -s -X POST http://127.0.0.1:8100/v1/chat -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" -d '{"query":"Which machines are on Line 2?"}'
 ```
 
 The response has `answer`, `status` (`answered`, `input_blocked` or `no_answer`),
@@ -117,9 +120,30 @@ it can continue it. A failed LLM call returns 502. `GET /health` shows how many 
 loaded, and `/docs` has the OpenAPI page.
 
 - **Tools load at startup.** After `sync_tools` and `embed_tools`, restart the API.
-- **`X-User-Id` is trusted as given.** Every caller has the same access until user identity and
-  site permissions are in place; don't expose the API beyond trusted callers yet.
 - **`BROKER_DEBUG=true`** prints the retrieval shortlist and each tool decision, like the CLI.
+
+### Sign-in
+
+The chat API accepts only tokens issued by the Factigent auth service (`src/mcp_broker/auth.py`):
+
+- **Checks:** RS256 signature with the auth service's public key
+  (`FACTIGENT_JWT_PUBLIC_KEY_PATH`), expiry, issuer `http://factigent.com`, and one of the roles
+  in `CHAT_ALLOWED_ROLES`. The payload may be DEFLATE-compressed, as the auth service sends it.
+- **Header:** `Authorization: Bearer <token>`, or `Fact-Auth-Token: Bearer <token>` as at the
+  Factigent gateway.
+- **Errors:** no token, a bad signature, an expired token or another issuer → 401; a role outside
+  the list → 403.
+- **The user:** `sub` names the user who owns the conversation. Token roles (without `ROLE_`)
+  and permissions are what tool policies in `config/tool_policies.json` can require.
+- **Passed on:** the token goes with every tool call as `Fact-Auth-Token`, and the MCP servers
+  forward only that header to their API. The Brain API checks it again and shows only the sites
+  in the token's `locationaccess` claim.
+- **Local testing without a token:** `AUTH_DISABLED=true` lets any caller in and trusts
+  `X-User-Id`. Run the Brain API with `BRAIN_AUTH_ENABLED=false` too. Never use either in a
+  shared environment.
+
+The CLI doesn't sign in. It calls the MCP servers directly, so it only works against a Brain API
+running with `BRAIN_AUTH_ENABLED=false`.
 
 ## Troubleshooting
 
@@ -127,6 +151,11 @@ loaded, and `/docs` has the OpenAPI page.
   the CLI or the chat API: one of the MCP servers in `MCP_SERVERS_JSON` isn't running. The
   "Configured MCP servers" lines show the URLs; start the missing one (step 3). Check with
   `lsof -nP -iTCP:8001 -iTCP:8004 -sTCP:LISTEN`.
+- **401 from the chat API:** the token is missing, expired, signed with another key, or
+  `FACTIGENT_JWT_PUBLIC_KEY_PATH` points at the wrong key. The `detail` says which.
+- **Brain tools fail with 401 in `tool_calls`:** the Brain API uses a different public key from
+  the chat API, or the brain MCP server was started before this version and doesn't forward the
+  token. Restart it.
 - **A Brain API endpoint is missing from answers:** the brain MCP server still has the old
   spec. Restart it after the Brain API, re-run `sync_tools` and `embed_tools`, then restart the
   CLI or chat API.

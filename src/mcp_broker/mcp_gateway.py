@@ -1,10 +1,32 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
-from fastmcp import Client  
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
 
 from mcp_broker.models import ToolDescriptor
+
+
+# Headers sent with every tool call made in the current request, for
+# example the user's Factigent token (Fact-Auth-Token). Set per request with
+# forwarding_headers(); the MCP server passes them on to the API it wraps.
+_forward_headers: ContextVar[dict[str, str]] = ContextVar(
+    "mcp_forward_headers",
+    default={},
+)
+
+
+@contextmanager
+def forwarding_headers(headers: dict[str, str]) -> Iterator[None]:
+    reset = _forward_headers.set(dict(headers))
+    try:
+        yield
+    finally:
+        _forward_headers.reset(reset)
 
 
 class MCPGateway:
@@ -438,8 +460,15 @@ class MCPGateway:
                 "MCP tool arguments must be a dictionary."
             )
 
+        headers = _forward_headers.get()
+        target: Any = (
+            StreamableHttpTransport(server_url, headers=headers)
+            if headers
+            else server_url
+        )
+
         async with Client(
-            server_url
+            target
         ) as client:
             result = await client.call_tool(
                 tool_name,
