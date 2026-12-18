@@ -9,6 +9,8 @@ import httpx
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 
+from mcp_broker.openapi_metadata import tag_component_with_http_method
+
 
 CURRENT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = CURRENT_DIR.parents[1]
@@ -327,4 +329,5 @@ mcp = FastMCP.from_openapi(
     openapi_spec=openapi_spec,
     client=api_client,
     name=f"Factigent {SOURCE_NAME} MCP Server",
+    mcp_component_fn=tag_component_with_http_method,
 )

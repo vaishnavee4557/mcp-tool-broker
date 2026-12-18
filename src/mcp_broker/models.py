@@ -116,6 +116,7 @@ class ToolDescriptor(BaseModel):
         if isinstance(self.annotations, dict):
             for key in (
                 "readOnlyHint",
+                "read_only_hint",
                 "read_only",
                 "is_read_only",
             ):

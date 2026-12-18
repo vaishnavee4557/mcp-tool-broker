@@ -144,12 +144,18 @@ def _explicit_read_only_hint(
     if isinstance(annotations, dict):
         for key in (
             "readOnlyHint",
+            "read_only_hint",
             "read_only",
             "is_read_only",
         ):
             value = annotations.get(key)
             if isinstance(value, bool):
                 return value
+
+    method = str(getattr(tool, "http_method", "") or "").strip().upper()
+
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return True
 
     return None
 
