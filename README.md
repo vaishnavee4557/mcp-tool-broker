@@ -66,16 +66,36 @@ python -m mcp_broker.embed_tools
 
 ### 5. Ask questions
 
+The CLI and the chat API run the same flow (`src/mcp_broker/chat_engine.py`): input
+guardrails, tool retrieval, the LLM picks and calls tools over MCP, the LLM answers, output
+guardrails.
+
 Interactive CLI:
 
 ```bash
 python -m mcp_broker.cli
 ```
 
-The CLI is the only entry point that runs the full flow today. The HTTP API
-(`uvicorn mcp_broker.api:app`, `POST /v1/chat` with an `X-User-Id` header) runs guardrails and
-saves the conversation, but still returns a placeholder answer: the tool loop in `cli.py` has
-not been wired into it yet.
+Chat API (from `src`, with the MCP servers running):
+
+```bash
+uvicorn mcp_broker.api:app --port 8100
+```
+
+```bash
+curl -s -X POST http://127.0.0.1:8100/v1/chat -H 'Content-Type: application/json' -H 'X-User-Id: test-user' -d '{"query":"Which machines are on Line 2?"}'
+```
+
+The response has `answer`, `status` (`answered`, `input_blocked` or `no_answer`),
+`tool_calls` (which APIs were called, with their arguments) and `conversation_id`. Send the
+`conversation_id` back to ask a follow-up in the same conversation; only the user who started
+it can continue it. A failed LLM call returns 502. `GET /health` shows how many tools were
+loaded, and `/docs` has the OpenAPI page.
+
+- **Tools load at startup.** After `sync_tools` and `embed_tools`, restart the API.
+- **`X-User-Id` is trusted as given.** Every caller has the same access until user identity and
+  site permissions are in place; don't expose the API beyond trusted callers yet.
+- **`BROKER_DEBUG=true`** prints the retrieval shortlist and each tool decision, like the CLI.
 
 ## Questions to test with (predictive-maintenance API)
 
