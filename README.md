@@ -46,6 +46,19 @@ docker exec -i factigent_pgvector psql -U factigent_app -d factigent_chatbot < s
 
 ### 3. MCP server for each API source (keep each running in its own terminal)
 
+**Shortcut:** `scripts/run_local.sh` does steps 3 and 5 (chat API) in one terminal. It starts
+an MCP server for every source in `MCP_SERVERS_JSON`, then the chat API on 8100 (`CHAT_PORT`
+to change it), and Ctrl+C stops them all. Add `--sync` to also run step 4 before the chat API
+starts. Before starting anything, it checks that each API's spec can be read and each port is
+free. Start the APIs and the pgvector store yourself first. Each output line is prefixed with
+the process name. The manual steps below do the same thing one process per terminal.
+
+```bash
+scripts/run_local.sh            # MCP servers + chat API
+scripts/run_local.sh --sync     # also reload the tool catalogue (after an API changes)
+```
+
+
 `.env` lists two sources. `OPENAPI_SOURCES_JSON` says where each API's spec lives, and
 `MCP_SERVERS_JSON` says which port its MCP server listens on:
 
