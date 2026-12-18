@@ -316,7 +316,71 @@ def count_openapi_operations(
     )
 
 
-openapi_spec = load_openapi_spec()
+def _allowed_methods() -> set[str]:
+    """
+    HTTP methods that may become MCP tools. Defaults to GET only, so the
+    LLM can read data but never train models, delete configs or start
+    jobs. Set OPENAPI_ALLOWED_METHODS (comma-separated) to widen it.
+    """
+
+    raw = os.getenv("OPENAPI_ALLOWED_METHODS", "GET") or "GET"
+
+    return {
+        method.strip().casefold()
+        for method in raw.split(",")
+        if method.strip()
+    }
+
+
+def filter_operations_by_method(
+    spec: dict[str, Any],
+    allowed: set[str],
+) -> dict[str, Any]:
+    """
+    Return a copy of the spec whose paths keep only the allowed methods.
+    Path-level keys that are not methods (parameters, summary, servers)
+    are kept; paths left with no operation are dropped.
+    """
+
+    operation_methods = {
+        "get",
+        "post",
+        "put",
+        "patch",
+        "delete",
+        "options",
+        "head",
+        "trace",
+    }
+
+    filtered_paths: dict[str, Any] = {}
+
+    for path, definition in (spec.get("paths") or {}).items():
+        if not isinstance(definition, dict):
+            continue
+
+        kept = {
+            key: value
+            for key, value in definition.items()
+            if str(key).casefold() not in operation_methods
+            or str(key).casefold() in allowed
+        }
+
+        if any(
+            str(key).casefold() in operation_methods
+            for key in kept
+        ):
+            filtered_paths[path] = kept
+
+    return {**spec, "paths": filtered_paths}
+
+
+ALLOWED_METHODS = _allowed_methods()
+
+openapi_spec = filter_operations_by_method(
+    load_openapi_spec(),
+    ALLOWED_METHODS,
+)
 
 api_client = httpx.AsyncClient(
     base_url=API_BASE_URL,
