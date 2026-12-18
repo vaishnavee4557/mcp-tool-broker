@@ -486,7 +486,12 @@ class MCPGateway:
             default=None,
         )
 
-        if data is not None:
+        # When the API's OpenAPI spec declares a response schema,
+        # FastMCP builds a generated Python object (for example
+        # "Root(...)") instead of plain JSON. Use .data only when it is
+        # plain JSON; otherwise read structured_content, which holds
+        # the same response as plain JSON.
+        if data is not None and self._is_plain_json(data):
             return self._to_python(
                 data
             )
@@ -541,6 +546,22 @@ class MCPGateway:
     # ========================================================
     # RESULT NORMALIZATION
     # ========================================================
+
+    @classmethod
+    def _is_plain_json(
+        cls,
+        value: Any,
+    ) -> bool:
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return True
+        if isinstance(value, dict):
+            return all(
+                isinstance(k, str) and cls._is_plain_json(v)
+                for k, v in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return all(cls._is_plain_json(v) for v in value)
+        return False
 
     @classmethod
     def _to_python(
